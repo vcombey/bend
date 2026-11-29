@@ -15,6 +15,7 @@ import * as fs from "node:fs";
 import * as mod from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
+import * as readline from "node:readline";
 import * as url from "node:url";
 import * as thr from "node:worker_threads";
 
@@ -37,6 +38,8 @@ usage:
   bend <file.bend> [args]       check the file, then run main with args
   bend <file.bend> -o <out>     build a binary; <out>.c emits C, <out>.js JS
   bend <file.bend> --check-only check the file and its imports; run nothing
+  bend <file.bend> --check-only --incremental
+                               check now and on each newline from stdin; reuse checked imports
   bend <file.bend> --publish    publish the file and its imports to the hub
   bend <page.html> -o <dir>     bundle a page that imports .bend files
   bend base [--types|<name>]    print Base, its types, or a name and subnames
@@ -174,6 +177,7 @@ async function cli_file(args: string[]): Promise<void> {
   const argv: string[] = [];
   let file: string | undefined;
   let only = false;
+  let incremental = false;
   let checkup = false;
   let publish = false;
   for (let i = 0; i < args.length; i += 1) {
@@ -182,6 +186,8 @@ async function cli_file(args: string[]): Promise<void> {
       return cli_say(1, HELP);
     } else if (a === "--check-only") {
       only = true;
+    } else if (a === "--incremental") {
+      incremental = true;
     } else if (a === "--checkup") {
       checkup = true;
     } else if (a === "--publish") {
@@ -202,6 +208,9 @@ async function cli_file(args: string[]): Promise<void> {
   if (file === undefined) {
     cli_say(1, HELP);
     process.exit(1);
+  }
+  if (incremental && !only) {
+    cli_fail("--incremental needs --check-only");
   }
   if (file.endsWith(".html")) {
     if (outs.length !== 1 || only || checkup || publish) {
@@ -230,6 +239,9 @@ async function cli_file(args: string[]): Promise<void> {
       return await cli_checkup(file);
     }
     if (only) {
+      if (incremental) {
+        return await cli_check_incremental(file);
+      }
       return cli_report(...await book_read(file), 1);
     }
     const seen = new Map<string, string | null>();
@@ -253,6 +265,24 @@ async function cli_file(args: string[]): Promise<void> {
   } catch (e) {
     cli_say(2, book_err(e) + "\n");
     process.exitCode = 1;
+  }
+}
+
+async function cli_check_incremental(file: string): Promise<void> {
+  const cache: Check_Cache = {};
+  const lines = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+  const check = async () => {
+    try {
+      cli_report(...await book_read(file, undefined, new Check_Inputs(), cache), 1);
+      process.exitCode = 0;
+    } catch (e) {
+      cli_say(2, book_err(e) + "\n");
+      process.exitCode = 1;
+    }
+  };
+  await check();
+  for await (const _ of lines) {
+    await check();
   }
 }
 
@@ -574,8 +604,78 @@ function cli_fail(msg: string): never {
 // Book
 // ====
 
+type Check_Cache = { prefix?: { key: string; book: Bend.Book } };
+
+// shortcut: parse imports on every check until the loader can expose a reusable dependency graph.
+// The loader records each resolved file immediately before reading it.
+class Check_Inputs extends Map<string, string | null> {
+  private stamps = new Map<string, string | undefined>();
+
+  override set(file: string, ns: string | null): this {
+    if (ns === null) {
+      this.stamps.set(file, check_stamp(file));
+    }
+    return super.set(file, ns);
+  }
+
+  prefix_key(): string | undefined {
+    const imports = [...this].slice(1);
+    const inputs = [];
+    for (const [file, ns] of imports) {
+      const stamp = this.stamps.get(file);
+      if (stamp === undefined || stamp !== check_stamp(file)) {
+        return undefined;
+      }
+      const digest = crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex");
+      if (stamp !== check_stamp(file)) {
+        return undefined;
+      }
+      inputs.push([file, ns, digest]);
+    }
+    return JSON.stringify(inputs);
+  }
+}
+
+function check_stamp(file: string): string | undefined {
+  const info = fs.statSync(file, { bigint: true, throwIfNoEntry: false });
+  if (info?.isFile()) {
+    return [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join(":");
+  }
+}
+
+function book_check_prefix(book: Bend.Book, n0: number, seen: Check_Inputs, cache: Check_Cache): number {
+  if (n0 === 0) {
+    return 0;
+  }
+  const order = book.order.slice(0, n0);
+  const names = new Set(order);
+  // A fill in the entry can change how book_valid sees an earlier law.
+  if (book.order.slice(n0).some((name) => names.has(name))) {
+    return 0;
+  }
+  const key = seen.prefix_key();
+  if (key === undefined) {
+    return 0;
+  }
+  if (cache.prefix?.key !== key) {
+    const prefix = Bend.book_nil();
+    prefix.order = order;
+    for (const name of names) {
+      prefix.tlds[name] = { ...book.tlds[name] };
+    }
+    Bend.book_valid(prefix);
+    cache.prefix = { key, book: prefix };
+  }
+  const prefix = book_seed(cache.prefix.book);
+  Object.assign(book.tlds, prefix.tlds);
+  Object.assign(book.tmps, prefix.tmps);
+  book.hols = cache.prefix.book.hols;
+  book.open = cache.prefix.book.open;
+  return n0;
+}
+
 async function book_read(file: string, base?: Bend.Book,
-  seen = new Map<string, string | null>()): Promise<[Bend.Book, number]> {
+  seen = new Map<string, string | null>(), cache?: Check_Cache): Promise<[Bend.Book, number]> {
   const book = base === undefined ? Bend.book_nil() : book_seed(base);
   if (base !== undefined) {
     seen.set(BASE, "");
@@ -586,7 +686,10 @@ async function book_read(file: string, base?: Bend.Book,
     && !seen.has(fs.realpathSync(laws))) {
     cli_fail("PROOF.bend must import ./LAWS.bend");
   }
-  Bend.book_valid(book, base?.order.length ?? 0);
+  const done = cache !== undefined && seen instanceof Check_Inputs
+    ? book_check_prefix(book, n0, seen, cache)
+    : base?.order.length ?? 0;
+  Bend.book_valid(book, done);
   Comp.book_owned(book, Comp.SYNTH);
   const hols = book.hols + book.open;
   if (hols > 0) {
