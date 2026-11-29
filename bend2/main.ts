@@ -40,6 +40,8 @@ usage:
   bend <file.bend> --check-only check the file and its imports; run nothing
   bend <file.bend> --check-only --incremental
                                check now and on each newline from stdin; reuse checked imports
+  bend <file.bend> --check-only --incremental --json
+                               one JSON result per {"id":"..."} line from stdin
   bend <file.bend> --publish    publish the file and its imports to the hub
   bend <page.html> -o <dir>     bundle a page that imports .bend files
   bend base [--types|<name>]    print Base, its types, or a name and subnames
@@ -178,6 +180,7 @@ async function cli_file(args: string[]): Promise<void> {
   let file: string | undefined;
   let only = false;
   let incremental = false;
+  let json = false;
   let checkup = false;
   let publish = false;
   for (let i = 0; i < args.length; i += 1) {
@@ -188,6 +191,8 @@ async function cli_file(args: string[]): Promise<void> {
       only = true;
     } else if (a === "--incremental") {
       incremental = true;
+    } else if (a === "--json") {
+      json = true;
     } else if (a === "--checkup") {
       checkup = true;
     } else if (a === "--publish") {
@@ -211,6 +216,9 @@ async function cli_file(args: string[]): Promise<void> {
   }
   if (incremental && !only) {
     cli_fail("--incremental needs --check-only");
+  }
+  if (json && !incremental) {
+    cli_fail("--json needs --check-only --incremental");
   }
   if (file.endsWith(".html")) {
     if (outs.length !== 1 || only || checkup || publish) {
@@ -240,7 +248,7 @@ async function cli_file(args: string[]): Promise<void> {
     }
     if (only) {
       if (incremental) {
-        return await cli_check_incremental(file);
+        return await cli_check_incremental(file, json);
       }
       return cli_report(...await book_read(file), 1);
     }
@@ -268,9 +276,33 @@ async function cli_file(args: string[]): Promise<void> {
   }
 }
 
-async function cli_check_incremental(file: string): Promise<void> {
+async function cli_check_incremental(file: string, json: boolean): Promise<void> {
   const cache: Check_Cache = {};
   const lines = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+  if (json) {
+    for await (const line of lines) {
+      let id: unknown;
+      try {
+        id = JSON.parse(line)?.id;
+      } catch {}
+      const seen = new Map<string, string | null>();
+      let ok = false;
+      let diagnostics: Diagnostic[];
+      try {
+        if (typeof id !== "string") {
+          throw "Expected a JSON request with a string id";
+        }
+        const [book, n0] = await book_read(file, undefined, seen, cache);
+        const warning = book_warning(book, n0);
+        diagnostics = warning === null ? [] : [{ severity: "warning", message: warning }];
+        ok = true;
+      } catch (e) {
+        diagnostics = [book_diagnostic(e, seen)];
+      }
+      cli_say(1, JSON.stringify({ id: typeof id === "string" ? id : null, ok, diagnostics }) + "\n");
+    }
+    return;
+  }
   const check = async () => {
     try {
       cli_report(...await book_read(file, undefined, undefined, cache), 1);
@@ -533,7 +565,7 @@ async function pow_mine(hash: string, bytes: number): Promise<number> {
 // @unsafe is: the checker reads its type, never its code. If the book
 // holds one, a walk from the claims collects who names whom, then the
 // promises flood back along those edges.
-function cli_report(book: Bend.Book, n0: number, fd: number): void {
+function book_warning(book: Bend.Book, n0: number): string | null {
   const own  = [...new Set(book.order.slice(n0))];
   const bad  = new Set(Object.keys(book.tlds).filter((k) => {
     const t = book.tlds[k] as Bend.Def;
@@ -561,13 +593,71 @@ function cli_report(book: Bend.Book, n0: number, fd: number): void {
     uses[k]?.forEach((j) => bad.add(j));
   }
   const list = own.filter((k) => bad.has(k));
-  if (list.length > 0) {
-    cli_say(fd, `All terms check, but ${list.length} def${list.length === 1
+  return list.length === 0 ? null : `All terms check, but ${list.length} def${list.length === 1
       ? " relies" : "s rely"} on unsafe or foreign code:\n`
-      + list.map((k) => "- " + k + "\n").join(""));
+      + list.map((k) => "- " + k).join("\n");
+}
+
+function cli_report(book: Bend.Book, n0: number, fd: number): void {
+  const warning = book_warning(book, n0);
+  if (warning !== null) {
+    cli_say(fd, warning + "\n");
   } else if (fd === 1) {
     cli_say(1, "All terms check.\n");
   }
+}
+
+type Diagnostic = {
+  severity: "warning" | "error"; message: string;
+  path?: string; line?: number; column?: number;
+};
+
+function book_diagnostic(e: unknown, seen: Map<string, string | null>): Diagnostic {
+  const err = e as Bend.Err;
+  let message: string;
+  try {
+    message = book_err(e);
+  } catch (format_error) {
+    message = book_err(format_error);
+  }
+  const diagnostic: Diagnostic = { severity: "error", message };
+  const span = err?.$ === "Err" ? err.spn : undefined;
+  if (span === undefined) {
+    return diagnostic;
+  }
+  // Bend 2.0.20 spans carry source text. Match it against loaded files,
+  // leaving an ambiguous location unspecified instead of guessing.
+  const matches: string[] = [];
+  for (const file of seen.keys()) {
+    let text: string;
+    try {
+      text = fs.readFileSync(file, "utf8");
+    } catch {
+      continue;
+    }
+    if (text !== span.src) {
+      const lines = text.split("\n");
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i].trim();
+        if (/^import(\s|$)/.test(line)) {
+          lines[i] = "";
+        } else if (line !== "" && !line.startsWith("#")) {
+          break;
+        }
+      }
+      if (lines.join("\n") !== span.src) {
+        continue;
+      }
+    }
+    matches.push(file);
+  }
+  if (matches.length === 1) {
+    const before = span.src.slice(0, span.beg).split("\n");
+    diagnostic.path = matches[0];
+    diagnostic.line = before.length;
+    diagnostic.column = Array.from(before.at(-1) ?? "").length + 1;
+  }
+  return diagnostic;
 }
 
 // term_refs adds to out the names a term (a span skipped) refers to.
