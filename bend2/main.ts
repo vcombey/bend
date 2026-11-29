@@ -273,7 +273,7 @@ async function cli_check_incremental(file: string): Promise<void> {
   const lines = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
   const check = async () => {
     try {
-      cli_report(...await book_read(file, undefined, new Check_Inputs(), cache), 1);
+      cli_report(...await book_read(file, undefined, undefined, cache), 1);
       process.exitCode = 0;
     } catch (e) {
       cli_say(2, book_err(e) + "\n");
@@ -604,46 +604,41 @@ function cli_fail(msg: string): never {
 // Book
 // ====
 
-type Check_Cache = { prefix?: { key: string; book: Bend.Book } };
+type Check_Inputs = { decls: string[]; sources: string[] };
+type Check_Cache = { prefix?: { inputs: Check_Inputs; book: Bend.Book } };
 
-// shortcut: parse imports on every check until the loader can expose a reusable dependency graph.
-// The loader records each resolved file immediately before reading it.
-class Check_Inputs extends Map<string, string | null> {
-  private stamps = new Map<string, string | undefined>();
-
-  override set(file: string, ns: string | null): this {
-    if (ns === null) {
-      this.stamps.set(file, check_stamp(file));
+// Compare the parsed declarations in checker order. Rereading their paths
+// could identify a different file from the one that supplied these terms.
+function book_check_inputs(book: Bend.Book, order: Bend.Name[]): Check_Inputs {
+  const sources = new Map<string, number>();
+  const span_key = (key: string, value: unknown): unknown => {
+    if (key !== "s" || value === undefined) {
+      return value;
     }
-    return super.set(file, ns);
-  }
-
-  prefix_key(): string | undefined {
-    const imports = [...this].slice(1);
-    const inputs = [];
-    for (const [file, ns] of imports) {
-      const stamp = this.stamps.get(file);
-      if (stamp === undefined || stamp !== check_stamp(file)) {
-        return undefined;
-      }
-      const digest = crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex");
-      if (stamp !== check_stamp(file)) {
-        return undefined;
-      }
-      inputs.push([file, ns, digest]);
+    const { src, beg, end } = value as Bend.Span;
+    if (!sources.has(src)) {
+      sources.set(src, sources.size);
     }
-    return JSON.stringify(inputs);
-  }
+    return [sources.get(src), beg, end];
+  };
+  const decls = order.map((name) => {
+    const tld = book.tlds[name];
+    const T = Bend.term_lower(tld.T);
+    const lowered = tld.$ === "Def"
+      ? { ...tld, T, v: tld.v === null ? null : Bend.term_lower(tld.v) }
+      : { ...tld, T, c: tld.c.map((c) => ({ ...c, T: Bend.term_lower(c.T) })) };
+    return JSON.stringify([name, lowered], span_key);
+  });
+  return { decls, sources: [...sources.keys()] };
 }
 
-function check_stamp(file: string): string | undefined {
-  const info = fs.statSync(file, { bigint: true, throwIfNoEntry: false });
-  if (info?.isFile()) {
-    return [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join(":");
-  }
+function check_inputs_equal(a: Check_Inputs, b: Check_Inputs): boolean {
+  return a.decls.length === b.decls.length && a.sources.length === b.sources.length
+    && a.decls.every((d, i) => d === b.decls[i])
+    && a.sources.every((s, i) => s === b.sources[i]);
 }
 
-function book_check_prefix(book: Bend.Book, n0: number, seen: Check_Inputs, cache: Check_Cache): number {
+function book_check_prefix(book: Bend.Book, n0: number, cache: Check_Cache): number {
   if (n0 === 0) {
     return 0;
   }
@@ -653,11 +648,14 @@ function book_check_prefix(book: Bend.Book, n0: number, seen: Check_Inputs, cach
   if (book.order.slice(n0).some((name) => names.has(name))) {
     return 0;
   }
-  const key = seen.prefix_key();
-  if (key === undefined) {
+  let inputs: Check_Inputs;
+  try {
+    inputs = book_check_inputs(book, order);
+  } catch {
+    // Let the ordinary checker diagnose terms the snapshot cannot encode.
     return 0;
   }
-  if (cache.prefix?.key !== key) {
+  if (cache.prefix === undefined || !check_inputs_equal(cache.prefix.inputs, inputs)) {
     cache.prefix = undefined;
     const prefix = Bend.book_nil();
     prefix.order = order;
@@ -665,12 +663,11 @@ function book_check_prefix(book: Bend.Book, n0: number, seen: Check_Inputs, cach
       prefix.tlds[name] = { ...book.tlds[name] };
     }
     Bend.book_valid(prefix);
-    cache.prefix = { key, book: prefix };
+    cache.prefix = { inputs, book: prefix };
   }
   const prefix = book_seed(cache.prefix.book);
   Object.assign(book.tlds, prefix.tlds);
   Object.assign(book.tmps, prefix.tmps);
-  book.hols = cache.prefix.book.hols;
   book.open = cache.prefix.book.open;
   return n0;
 }
@@ -685,10 +682,13 @@ async function book_read(file: string, base?: Bend.Book,
   const laws = path.join(path.dirname(file), "LAWS.bend");
   if (path.basename(file) === "PROOF.bend" && fs.existsSync(laws)
     && !seen.has(fs.realpathSync(laws))) {
+    if (cache !== undefined) {
+      throw "Error: PROOF.bend must import ./LAWS.bend";
+    }
     cli_fail("PROOF.bend must import ./LAWS.bend");
   }
-  const done = cache !== undefined && seen instanceof Check_Inputs
-    ? book_check_prefix(book, n0, seen, cache)
+  const done = cache !== undefined
+    ? book_check_prefix(book, n0, cache)
     : base?.order.length ?? 0;
   Bend.book_valid(book, done);
   Comp.book_owned(book, Comp.SYNTH);

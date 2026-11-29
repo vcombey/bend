@@ -246,6 +246,19 @@ try {
   check("guide, base and a program run through the executable",
     guide.out.startsWith("# Bend") && base.out.startsWith("type Map")
     && sum5.code === 0 && sum5.out === "5n\n");
+  const hole = path.join(lib.ROOT, "tests", "check", "hole_todo.bend");
+  const imported_hole = path.join(TMP, "imported_hole.bend");
+  fs.writeFileSync(imported_hole, "import " + hole + " as Hole\n");
+  for (const source of [hole, imported_hole]) {
+    const args = [source, "--check-only"];
+    const env = { BEND_NO_TELEMETRY: "1" };
+    const full = await bend(args, env);
+    const incremental = await run(BIN, [...args, "--incremental"], env, "\n");
+    check("incremental check rejects TODOs in " + path.basename(source),
+      full.code === 1 && full.err.includes("1 TODO found.")
+      && incremental.code === full.code && incremental.out === ""
+      && incremental.err === full.err.repeat(2));
+  }
   script = script.replace(sum, "0".repeat(64));
   const fake = await install();
   script = script.replace("0".repeat(64), sum);
