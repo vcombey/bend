@@ -627,7 +627,7 @@ function book_diagnostic(e: unknown, seen: Map<string, string | null>): Diagnost
   }
   // Bend 2.0.20 spans carry source text. Match it against loaded files,
   // leaving an ambiguous location unspecified instead of guessing.
-  const matches: string[] = [];
+  let matches: string[] = [];
   for (const file of seen.keys()) {
     let text: string;
     try {
@@ -650,6 +650,16 @@ function book_diagnostic(e: unknown, seen: Map<string, string | null>): Diagnost
       }
     }
     matches.push(file);
+  }
+  if (matches.length > 1 && err.def !== undefined) {
+    const definition = err.def;
+    const owners = matches.filter((file) => {
+      const namespace = seen.get(file);
+      return namespace && definition.startsWith(namespace + ".");
+    });
+    if (owners.length === 1) {
+      matches = owners;
+    }
   }
   if (matches.length === 1) {
     const before = span.src.slice(0, span.beg).split("\n");
@@ -755,13 +765,13 @@ function book_check_prefix(book: Bend.Book, n0: number, cache: Check_Cache): num
   if (saved === undefined || !check_strings_equal(saved.inputs.order, inputs.order)
     || !check_strings_equal(saved.inputs.decls, inputs.decls)
     || !check_strings_equal(saved.inputs.sources, inputs.sources)) {
-    cache.prefix = undefined;
     const prefix = Bend.book_nil();
     prefix.order = order;
     for (const name of names) {
       prefix.tlds[name] = { ...book.tlds[name] };
     }
     Bend.book_valid(prefix);
+    // Preserve the last checked imports while an edit is invalid.
     saved = cache.prefix = { inputs, book: prefix };
   }
   const prefix = book_seed(saved.book);

@@ -260,17 +260,19 @@ try {
       && incremental.err === full.err.repeat(2));
   }
   const invalid = path.join(TMP, "invalid.bend");
+  const identical = path.join(TMP, "identical.bend");
   const invalid_entry = path.join(TMP, "invalid_entry.bend");
-  fs.writeFileSync(invalid, "import Base\ndef answer() -> Nat:\n  True{}\n");
-  fs.writeFileSync(invalid_entry, "import ./invalid.bend as Invalid\n");
+  fs.copyFileSync(path.join(lib.ROOT, "tests", "check", "bool_word_bridge.bend"), invalid);
+  fs.copyFileSync(invalid, identical);
+  fs.writeFileSync(invalid_entry, "import ./invalid.bend as Invalid\nimport ./identical.bend as Identical\n");
   const diagnostics = await run(BIN, [invalid_entry, "--check-only", "--incremental", "--json"],
     { BEND_NO_TELEMETRY: "1" }, '{"id":"first"}\n{"id":"second"}\n');
   const replies = diagnostics.out.trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
   check("JSON checks correlate requests and locate imported type errors",
     diagnostics.code === 0 && diagnostics.err === "" && replies.length === 2
     && replies.every((reply, index) => reply.id === ["first", "second"][index] && reply.ok === false
-      && reply.diagnostics[0].path === fs.realpathSync(invalid) && reply.diagnostics[0].line === 3
-      && reply.diagnostics[0].column === 3 && reply.diagnostics[0].message.includes("Nat")));
+      && reply.diagnostics[0].path === fs.realpathSync(invalid) && reply.diagnostics[0].line === 9
+      && reply.diagnostics[0].column === 5 && reply.diagnostics[0].message.includes("U32")));
   script = script.replace(sum, "0".repeat(64));
   const fake = await install();
   script = script.replace("0".repeat(64), sum);
