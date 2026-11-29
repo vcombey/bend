@@ -1,0 +1,16 @@
+bend2/main.ts
+  h_39ce90a04346de 43-44,183,194-195,220-222,251,279,282-305,568,596,598-604,610-662
+gates/ping.ts
+  h_39ce90a04346de 262-273
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "24a537ae0f10a90d00a5a52311e10d2260d9bfce",
+  "prompts": {},
+  "humans": {
+    "h_39ce90a04346de": {
+      "author": "vcombey <vincent.combey@gmail.com>"
+    }
+  }
+}
