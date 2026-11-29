@@ -658,6 +658,7 @@ function book_check_prefix(book: Bend.Book, n0: number, seen: Check_Inputs, cach
     return 0;
   }
   if (cache.prefix?.key !== key) {
+    cache.prefix = undefined;
     const prefix = Bend.book_nil();
     prefix.order = order;
     for (const name of names) {
