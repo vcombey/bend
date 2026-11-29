@@ -604,38 +604,44 @@ function cli_fail(msg: string): never {
 // Book
 // ====
 
-type Check_Inputs = { decls: string[]; sources: string[] };
+type Check_Inputs = { order: Bend.Name[]; decls: string[]; sources: string[] };
 type Check_Cache = { prefix?: { inputs: Check_Inputs; book: Bend.Book } };
 
 // Compare the parsed declarations in checker order. Rereading their paths
 // could identify a different file from the one that supplied these terms.
-function book_check_inputs(book: Bend.Book, order: Bend.Name[]): Check_Inputs {
+function book_check_inputs(book: Bend.Book, order: Bend.Name[], names: Set<Bend.Name>): Check_Inputs {
   const sources = new Map<string, number>();
+  const spans = new WeakMap<Bend.Span, string>();
   const span_key = (key: string, value: unknown): unknown => {
     if (key !== "s" || value === undefined) {
       return value;
     }
-    const { src, beg, end } = value as Bend.Span;
+    const span = value as Bend.Span;
+    const known = spans.get(span);
+    if (known !== undefined) {
+      return known;
+    }
+    const { src, beg, end } = span;
     if (!sources.has(src)) {
       sources.set(src, sources.size);
     }
-    return [sources.get(src), beg, end];
+    const saved = sources.get(src) + ":" + beg + ":" + end;
+    spans.set(span, saved);
+    return saved;
   };
-  const decls = order.map((name) => {
+  const decls = [...names].map((name) => {
     const tld = book.tlds[name];
     const T = Bend.term_lower(tld.T);
     const lowered = tld.$ === "Def"
       ? { ...tld, T, v: tld.v === null ? null : Bend.term_lower(tld.v) }
       : { ...tld, T, c: tld.c.map((c) => ({ ...c, T: Bend.term_lower(c.T) })) };
-    return JSON.stringify([name, lowered], span_key);
+    return JSON.stringify(lowered, span_key);
   });
-  return { decls, sources: [...sources.keys()] };
+  return { order, decls, sources: [...sources.keys()] };
 }
 
-function check_inputs_equal(a: Check_Inputs, b: Check_Inputs): boolean {
-  return a.decls.length === b.decls.length && a.sources.length === b.sources.length
-    && a.decls.every((d, i) => d === b.decls[i])
-    && a.sources.every((s, i) => s === b.sources[i]);
+function check_strings_equal(a: string[], b: string[]): boolean {
+  return a.length === b.length && a.every((s, i) => s === b[i]);
 }
 
 function book_check_prefix(book: Bend.Book, n0: number, cache: Check_Cache): number {
@@ -650,12 +656,15 @@ function book_check_prefix(book: Bend.Book, n0: number, cache: Check_Cache): num
   }
   let inputs: Check_Inputs;
   try {
-    inputs = book_check_inputs(book, order);
+    inputs = book_check_inputs(book, order, names);
   } catch {
     // Let the ordinary checker diagnose terms the snapshot cannot encode.
     return 0;
   }
-  if (cache.prefix === undefined || !check_inputs_equal(cache.prefix.inputs, inputs)) {
+  let saved = cache.prefix;
+  if (saved === undefined || !check_strings_equal(saved.inputs.order, inputs.order)
+    || !check_strings_equal(saved.inputs.decls, inputs.decls)
+    || !check_strings_equal(saved.inputs.sources, inputs.sources)) {
     cache.prefix = undefined;
     const prefix = Bend.book_nil();
     prefix.order = order;
@@ -663,12 +672,12 @@ function book_check_prefix(book: Bend.Book, n0: number, cache: Check_Cache): num
       prefix.tlds[name] = { ...book.tlds[name] };
     }
     Bend.book_valid(prefix);
-    cache.prefix = { inputs, book: prefix };
+    saved = cache.prefix = { inputs, book: prefix };
   }
-  const prefix = book_seed(cache.prefix.book);
+  const prefix = book_seed(saved.book);
   Object.assign(book.tlds, prefix.tlds);
   Object.assign(book.tmps, prefix.tmps);
-  book.open = cache.prefix.book.open;
+  book.open = saved.book.open;
   return n0;
 }
 
