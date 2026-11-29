@@ -1,0 +1,19 @@
+bend2/main.ts
+  s_0a1e6567e9ea60::t_1df884e51845a4 661
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "a1ff78691d5b21ea25b2067b654aebf107ab09ba",
+  "prompts": {},
+  "sessions": {
+    "s_0a1e6567e9ea60": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2266e-4ff7-7241-82bb-db18eab649a4",
+        "model": "gpt-6.2-astra"
+      },
+      "human_author": "vcombey <vincent.combey@gmail.com>"
+    }
+  }
+}
