@@ -1,0 +1,19 @@
+gates/ping.ts
+  s_d33667771a5f9e::t_c15fcae28ed8d2 263,265-267,274-275
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "89c2da507c670aea497f7ab20829569b221c21c0",
+  "prompts": {},
+  "sessions": {
+    "s_d33667771a5f9e": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2271e-3902-7012-bd8e-f535bb5da7ae",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "vcombey <vincent.combey@gmail.com>"
+    }
+  }
+}
