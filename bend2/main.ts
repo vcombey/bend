@@ -277,7 +277,7 @@ async function cli_file(args: string[]): Promise<void> {
 }
 
 async function cli_check_incremental(file: string, json: boolean): Promise<void> {
-  const cache: Check_Cache = {};
+  const cache: Check_Cache = { reusedDeclarations: 0 };
   const lines = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
   if (json) {
     for await (const line of lines) {
@@ -288,6 +288,7 @@ async function cli_check_incremental(file: string, json: boolean): Promise<void>
       const seen = new Map<string, string | null>();
       let ok = false;
       let diagnostics: Diagnostic[];
+      cache.reusedDeclarations = 0;
       try {
         if (typeof id !== "string") {
           throw "Expected a JSON request with a string id";
@@ -299,7 +300,10 @@ async function cli_check_incremental(file: string, json: boolean): Promise<void>
       } catch (e) {
         diagnostics = [book_diagnostic(e, seen)];
       }
-      cli_say(1, JSON.stringify({ id: typeof id === "string" ? id : null, ok, diagnostics }) + "\n");
+      cli_say(1, JSON.stringify({
+        id: typeof id === "string" ? id : null, ok, diagnostics,
+        reusedDeclarations: cache.reusedDeclarations,
+      }) + "\n");
     }
     return;
   }
@@ -704,12 +708,16 @@ function cli_fail(msg: string): never {
 // Book
 // ====
 
-type Check_Inputs = { order: Bend.Name[]; decls: string[]; sources: string[] };
-type Check_Cache = { prefix?: { inputs: Check_Inputs; book: Bend.Book } };
+type Check_Decl = { key: string; sourceCount: number };
+type Check_Inputs = { order: Bend.Name[]; decls: Check_Decl[]; sources: string[] };
+type Check_Cache = {
+  snapshot?: { inputs: Check_Inputs; checkpoints: Map<number, Bend.Book> };
+  reusedDeclarations: number;
+};
 
 // Compare the parsed declarations in checker order. Rereading their paths
 // could identify a different file from the one that supplied these terms.
-function book_check_inputs(book: Bend.Book, order: Bend.Name[], names: Set<Bend.Name>): Check_Inputs {
+function book_check_inputs(book: Bend.Book, order: Bend.Name[]): Check_Inputs {
   const sources = new Map<string, number>();
   const spans = new WeakMap<Bend.Span, string>();
   const span_key = (key: string, value: unknown): unknown => {
@@ -729,19 +737,40 @@ function book_check_inputs(book: Bend.Book, order: Bend.Name[], names: Set<Bend.
     spans.set(span, saved);
     return saved;
   };
-  const decls = [...names].map((name) => {
+  const byName = new Map<Bend.Name, Check_Decl>();
+  const decls = order.map((name) => {
+    const previous = byName.get(name);
+    if (previous !== undefined) {
+      return previous;
+    }
     const tld = book.tlds[name];
     const T = Bend.term_lower(tld.T);
     const lowered = tld.$ === "Def"
       ? { ...tld, T, v: tld.v === null ? null : Bend.term_lower(tld.v) }
       : { ...tld, T, c: tld.c.map((c) => ({ ...c, T: Bend.term_lower(c.T) })) };
-    return JSON.stringify(lowered, span_key);
+    const declaration = { key: JSON.stringify(lowered, span_key), sourceCount: sources.size };
+    byName.set(name, declaration);
+    return declaration;
   });
   return { order, decls, sources: [...sources.keys()] };
 }
 
-function check_strings_equal(a: string[], b: string[]): boolean {
-  return a.length === b.length && a.every((s, i) => s === b[i]);
+function matching_declarations(a: Check_Inputs, b: Check_Inputs): number {
+  const limit = Math.min(a.order.length, b.order.length);
+  let source = 0;
+  for (let i = 0; i < limit; i++) {
+    const old = a.decls[i];
+    const fresh = b.decls[i];
+    if (a.order[i] !== b.order[i] || old.key !== fresh.key || old.sourceCount !== fresh.sourceCount) {
+      return i;
+    }
+    for (; source < fresh.sourceCount; source++) {
+      if (a.sources[source] !== b.sources[source]) {
+        return i;
+      }
+    }
+  }
+  return limit;
 }
 
 function book_check_prefix(book: Bend.Book, n0: number, cache: Check_Cache): number {
@@ -749,36 +778,71 @@ function book_check_prefix(book: Bend.Book, n0: number, cache: Check_Cache): num
     return 0;
   }
   const order = book.order.slice(0, n0);
-  const names = new Set(order);
-  // A fill in the entry can change how book_valid sees an earlier law.
-  if (book.order.slice(n0).some((name) => names.has(name))) {
-    return 0;
-  }
   let inputs: Check_Inputs;
   try {
-    inputs = book_check_inputs(book, order, names);
+    inputs = book_check_inputs(book, order);
   } catch {
     // Let the ordinary checker diagnose terms the snapshot cannot encode.
     return 0;
   }
-  let saved = cache.prefix;
-  if (saved === undefined || !check_strings_equal(saved.inputs.order, inputs.order)
-    || !check_strings_equal(saved.inputs.decls, inputs.decls)
-    || !check_strings_equal(saved.inputs.sources, inputs.sources)) {
-    const prefix = Bend.book_nil();
-    prefix.order = order;
-    for (const name of names) {
+  const saved = cache.snapshot;
+  const matched = saved === undefined ? 0 : matching_declarations(saved.inputs, inputs);
+  const last = new Map(book.order.map((name, i) => [name, i]));
+  const checkpoints = new Map<number, Bend.Book>();
+  const limits: number[] = [];
+  // shortcut: space checkpoints to bound retained state until Book supports cheap persistent updates.
+  const stride = Math.ceil(n0 / 16);
+  let nextCut = stride;
+  let lastFill = -1;
+  let checked: Bend.Book | undefined;
+  for (const [i, name] of order.entries()) {
+    lastFill = Math.max(lastFill, last.get(name) ?? i);
+    if (i < lastFill) {
+      continue;  // book_valid needs the last occurrence of every name, including law fills.
+    }
+    const end = i + 1;
+    const previous = end <= matched ? saved?.checkpoints.get(end) : undefined;
+    if (previous !== undefined) {
+      checked = previous;
+    }
+    if (end >= nextCut || end === n0) {
+      limits.push(end);
+      nextCut = end + stride;
+    }
+  }
+  const reused = checked?.order.length ?? 0;
+  cache.reusedDeclarations = reused;
+  if (checked !== undefined) {
+    checkpoints.set(reused, checked);
+  }
+  for (const end of limits) {
+    if (end <= reused) {
+      const previous = saved?.checkpoints.get(end);
+      if (previous !== undefined) {
+        checkpoints.set(end, previous);
+      }
+      continue;
+    }
+    const done = checked?.order.length ?? 0;
+    const prefix = checked === undefined ? Bend.book_nil() : book_seed(checked);
+    prefix.open = checked?.open ?? 0;
+    for (const name of order.slice(done, end)) {
+      prefix.order.push(name);
       prefix.tlds[name] = { ...book.tlds[name] };
     }
-    Bend.book_valid(prefix);
-    // Preserve the last checked imports while an edit is invalid.
-    saved = cache.prefix = { inputs, book: prefix };
+    Bend.book_valid(prefix, done);
+    checkpoints.set(end, prefix);
+    checked = prefix;
   }
-  const prefix = book_seed(saved.book);
+  if (checked === undefined) {
+    return 0;
+  }
+  cache.snapshot = { inputs, checkpoints };
+  const prefix = book_seed(checked);
   Object.assign(book.tlds, prefix.tlds);
   Object.assign(book.tmps, prefix.tmps);
-  book.open = saved.book.open;
-  return n0;
+  book.open = checked.open;
+  return checked.order.length;
 }
 
 async function book_read(file: string, base?: Bend.Book,
