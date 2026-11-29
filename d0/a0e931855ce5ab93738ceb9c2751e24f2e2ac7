@@ -1,0 +1,14 @@
+bend2/main.ts
+  h_39ce90a04346de 280,291,303-306,711-716,720,740-745,751-753,758-773,783,788-830,833-838,840-841,844-845
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "d0a0e931855ce5ab93738ceb9c2751e24f2e2ac7",
+  "prompts": {},
+  "humans": {
+    "h_39ce90a04346de": {
+      "author": "vcombey <vincent.combey@gmail.com>"
+    }
+  }
+}
